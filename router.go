@@ -1,15 +1,11 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"log"
-	"maps"
+
 	"os"
 	"path/filepath"
-	"runtime"
+
 	"sort"
 	"strconv"
 	"strings"
@@ -40,11 +36,12 @@ type config struct {
 	TTL          time.Duration `yaml:"ttl"`           // idle time before a binding is forgotten
 	RebindAfter  time.Duration `yaml:"rebind_after"`  // how long a bound account may be missing before the session moves
 	MinRemaining float64       `yaml:"min_remaining"` // weekly percent below which new sessions avoid an account
-	StateFile    string        `yaml:"state_file"`
+	StateFile    string        `yaml:"-"`
 }
 
 func defaultConfig() config {
-	return config{Mode: "shadow", TTL: 168 * time.Hour, RebindAfter: 15 * time.Minute, MinRemaining: 5, StateFile: "plugins/expiring-quota-first-data/state.json"}
+	home, _ := os.UserHomeDir()
+	return config{Mode: "shadow", TTL: 168 * time.Hour, RebindAfter: 15 * time.Minute, MinRemaining: 5, StateFile: filepath.Join(home, ".config", "cliproxyapi", "scheduler", "state.enc")}
 }
 
 type binding struct {
@@ -89,42 +86,20 @@ type state struct {
 }
 
 type router struct {
-	mu     sync.Mutex
-	saveMu sync.Mutex // one writer of the state file at a time
-	cfg    config
-	st     state
-	dirty  bool
-	now    func() time.Time
+	key     []byte
+	digest  [32]byte
+	loadErr error
+	mu      sync.Mutex
+	saveMu  sync.Mutex // one writer of the state file at a time
+	cfg     config
+	st      state
+	dirty   bool
+	now     func() time.Time
 }
 
 func newRouter(cfg config) *router {
 	r := &router{cfg: cfg, now: func() time.Time { return time.Now().UTC() }, st: state{Mode: cfg.Mode, Bindings: map[string]*binding{}, Accounts: map[string]*account{}, Models: map[string]string{}}}
-	raw, err := os.ReadFile(cfg.StateFile)
-	if err != nil {
-		return r
-	}
-	var loaded state
-	if err := json.Unmarshal(raw, &loaded); err != nil {
-		// Kept aside rather than overwritten by the next save, so a bad file can still be looked at.
-		log.Printf("expiring-quota-first: unreadable state file, starting fresh and keeping it as %s.corrupt: %v", cfg.StateFile, err)
-		_ = os.Rename(cfg.StateFile, cfg.StateFile+".corrupt")
-		return r
-	}
-	if loaded.Mode == cfg.Mode {
-		for k, b := range loaded.Bindings {
-			if b != nil && b.AuthID != "" {
-				r.st.Bindings[k] = b
-			}
-		}
-	}
-	for k, a := range loaded.Accounts {
-		if a != nil {
-			r.st.Accounts[k] = a
-		}
-	}
-	maps.Copy(r.st.Models, loaded.Models)
-	r.st.Recent = loaded.Recent
-	r.dirty = loaded.Mode != cfg.Mode
+	r.loadErr = r.load()
 	return r
 }
 
@@ -132,6 +107,7 @@ func newRouter(cfg config) *router {
 func (r *router) reconfigure(cfg config) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	cfg.StateFile = r.cfg.StateFile
 	if cfg.Mode != r.st.Mode {
 		r.st.Bindings = map[string]*binding{}
 		r.st.Mode = cfg.Mode
@@ -194,7 +170,7 @@ func (r *router) upstream(model string) string {
 func (a *account) modelFull(model string) (string, time.Time, bool) {
 	m := strings.ToLower(model)
 	for fam, until := range a.ModelFullUntil {
-		if strings.Contains(m, fam) {
+		if fam != "" && strings.Contains(m, fam) {
 			return fam, until, true
 		}
 	}
@@ -208,12 +184,12 @@ func (r *router) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPic
 		return unhandled
 	}
 	key, parentKey := sessionKeys(provider, req)
-	if key == "" {
+	if key == "" || len(key) > 1024 || len(parentKey) > 1024 || len(req.Model) > 256 {
 		return unhandled
 	}
-	key = shortHash(key)
+	key = r.hash(key)
 	if parentKey != "" {
-		parentKey = shortHash(parentKey)
+		parentKey = r.hash(parentKey)
 	}
 
 	r.mu.Lock()
@@ -221,11 +197,23 @@ func (r *router) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPic
 	now := r.now()
 	offered := map[string]bool{}
 	for _, c := range req.Candidates {
+		if len(c.ID) > 512 || c.ID == "" {
+			return unhandled
+		}
 		offered[c.ID] = true
 	}
 	fit := func(id string) bool { s, _ := r.standing(id, req.Model, offered[id], now); return s != unusable }
 
 	b := r.st.Bindings[key]
+	if b == nil && len(r.st.Bindings) >= maxBindings {
+		var oldest string
+		for k, v := range r.st.Bindings {
+			if oldest == "" || v.LastSeen.Before(r.st.Bindings[oldest].LastSeen) {
+				oldest = k
+			}
+		}
+		delete(r.st.Bindings, oldest)
+	}
 	if b != nil && now.Sub(b.LastSeen) > r.cfg.TTL {
 		b = nil
 	}
@@ -327,23 +315,32 @@ func (r *router) best(cands []pluginapi.SchedulerAuthCandidate, model string, no
 }
 
 func (r *router) observe(rec pluginapi.UsageRecord) {
-	if rec.AuthID == "" {
+	if !trustedUsage(rec) || rec.AuthID == "" || len(rec.AuthID) > 512 || len(rec.Model) > 256 || len(rec.Alias) > 256 {
 		return
 	}
 	now := r.now()
 	h := rec.ResponseHeaders
 	w, hasWeekly := weeklyWindow(h, now)
 	sharedUntil, sharedRejected := sharedWeeklyRejected(h)
+	if hasWeekly && !validReset(w.reset, now) {
+		hasWeekly = false
+	}
+	if sharedRejected && !validReset(sharedUntil, now) {
+		sharedRejected = false
+	}
 	status := rec.Failure.StatusCode
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if alias := strings.ToLower(strings.TrimSpace(rec.Alias)); alias != "" && rec.Model != "" && alias != strings.ToLower(rec.Model) && r.st.Models[alias] != rec.Model {
+	if alias := strings.ToLower(strings.TrimSpace(rec.Alias)); alias != "" && rec.Model != "" && alias != strings.ToLower(rec.Model) && r.st.Models[alias] != rec.Model && len(r.st.Models) < maxAliases {
 		r.st.Models[alias] = rec.Model
 		r.dirty = true
 	}
 	a := r.st.Accounts[rec.AuthID]
 	if a == nil {
+		if len(r.st.Accounts) >= maxAccounts {
+			return
+		}
 		a = &account{}
 		r.st.Accounts[rec.AuthID] = a
 	}
@@ -386,7 +383,7 @@ func (r *router) observe(rec pluginapi.UsageRecord) {
 	}
 	scopedUntil, scopedFull := scopedWeeklyFull(h, now)
 	switch fam := modelFamily(rec.Model); {
-	case scopedFull && fam != "":
+	case scopedFull && fam != "" && len(a.ModelFullUntil) < 32 && validReset(scopedUntil, now):
 		markModelFull(fam, scopedUntil)
 	case !rec.Failed:
 		if fam, until, ok := a.modelFull(rec.Model); ok && !now.Before(until) {
@@ -429,7 +426,7 @@ func weeklyWindow(h map[string][]string, now time.Time) (weekly, bool) {
 	get := func(name string) string { return header(h, name) }
 	if reset, ok := unixHeader(get("Anthropic-Ratelimit-Unified-7d-Reset")); ok {
 		w := weekly{reset: reset}
-		if u, err := strconv.ParseFloat(get("Anthropic-Ratelimit-Unified-7d-Utilization"), 64); err == nil && u >= 0 {
+		if u, err := strconv.ParseFloat(get("Anthropic-Ratelimit-Unified-7d-Utilization"), 64); err == nil && u >= 0 && u <= 1 {
 			w.used, w.hasUsed = min(u, 1), true
 		}
 		w.full = w.hasUsed && w.used >= 1 || strings.EqualFold(get("Anthropic-Ratelimit-Unified-7d-Status"), "rejected")
@@ -443,12 +440,12 @@ func weeklyWindow(h map[string][]string, now time.Time) (weekly, bool) {
 		w := weekly{}
 		if t, ok := unixHeader(get(base + "Reset-At")); ok {
 			w.reset = t
-		} else if sec, err := strconv.ParseInt(get(base+"Reset-After-Seconds"), 10, 64); err == nil {
+		} else if sec, err := strconv.ParseInt(get(base+"Reset-After-Seconds"), 10, 64); err == nil && sec > 0 && sec <= 8*86400 {
 			w.reset = now.Add(time.Duration(sec) * time.Second).UTC().Truncate(time.Minute)
 		} else {
 			continue
 		}
-		if p, err := strconv.ParseFloat(get(base+"Used-Percent"), 64); err == nil && p >= 0 {
+		if p, err := strconv.ParseFloat(get(base+"Used-Percent"), 64); err == nil && p >= 0 && p <= 100 {
 			w.used, w.hasUsed = min(p/100, 1), true
 		}
 		w.full = w.hasUsed && w.used >= 1
@@ -472,7 +469,7 @@ func sharedWeeklyRejected(h map[string][]string) (time.Time, bool) {
 func scopedWeeklyFull(h map[string][]string, now time.Time) (time.Time, bool) {
 	const base = "Anthropic-Ratelimit-Unified-7d_oi-"
 	full := strings.EqualFold(header(h, base+"Status"), "rejected")
-	if u, err := strconv.ParseFloat(header(h, base+"Utilization"), 64); err == nil && u >= 1 {
+	if u, err := strconv.ParseFloat(header(h, base+"Utilization"), 64); err == nil && u == 1 {
 		full = true
 	}
 	if !full {
@@ -482,7 +479,7 @@ func scopedWeeklyFull(h map[string][]string, now time.Time) (time.Time, bool) {
 		return until, true
 	}
 	// The one public report of a rejected 7d_oi bucket (1jehuang/jcode#1501) lists Retry-After and no reset; whether the reset was absent or left out of the list is unconfirmed.
-	if sec, err := strconv.ParseInt(header(h, "Retry-After"), 10, 64); err == nil && sec > 0 {
+	if sec, err := strconv.ParseInt(header(h, "Retry-After"), 10, 64); err == nil && sec > 0 && sec <= 8*86400 {
 		return now.Add(time.Duration(sec) * time.Second), true
 	}
 	return time.Time{}, false
@@ -561,82 +558,17 @@ func (r *router) record(d decision) {
 	r.dirty = true
 }
 
-func (r *router) save() error {
-	r.saveMu.Lock()
-	defer r.saveMu.Unlock()
-	r.mu.Lock()
-	if !r.dirty {
-		r.mu.Unlock()
-		return nil
+func validReset(at, now time.Time) bool { return at.After(now) && !at.After(now.Add(8*24*time.Hour)) }
+func trustedUsage(rec pluginapi.UsageRecord) bool {
+	if rec.AuthType != "oauth" {
+		return false
 	}
-	now := r.now()
-	for k, b := range r.st.Bindings {
-		if now.Sub(b.LastSeen) > r.cfg.TTL {
-			delete(r.st.Bindings, k)
-		}
+	base := strings.TrimRight(rec.BaseURL, "/")
+	switch rec.Provider {
+	case "claude":
+		return base == "" || base == "https://api.anthropic.com"
+	case "codex":
+		return base == "" || base == "https://chatgpt.com/backend-api/codex" || base == "https://chatgpt.com/backend-api"
 	}
-	raw, err := json.Marshal(r.st)
-	r.dirty = false
-	file := r.cfg.StateFile
-	r.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	tmp := file + ".tmp"
-	err = os.MkdirAll(filepath.Dir(file), 0o700)
-	if err == nil {
-		err = writeSynced(tmp, raw)
-	}
-	if err == nil {
-		err = os.Rename(tmp, file)
-	}
-	if err == nil {
-		err = syncDir(filepath.Dir(file))
-	}
-	if err != nil {
-		r.mu.Lock()
-		r.dirty = true // retry on the next tick
-		r.mu.Unlock()
-		return fmt.Errorf("cannot save state to %s: %w", file, err)
-	}
-	return nil
-}
-
-// writeSynced flushes the contents before the rename, and syncDir the rename itself, so a power cut leaves the old file or the new one, never an empty one and never the one before the latest save.
-func writeSynced(path string, raw []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(raw)
-	if err == nil {
-		err = f.Sync()
-	}
-	if errClose := f.Close(); err == nil {
-		err = errClose
-	}
-	return err
-}
-
-// syncDir flushes a directory, which fsync on a file inside it does not do (fsync(2)); without it a rename can be undone by a power cut.
-// Windows refuses to flush a directory opened for reading, and a directory cannot be opened for writing, so there the rename is left to the file system.
-func syncDir(dir string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	err = d.Sync()
-	if errClose := d.Close(); err == nil {
-		err = errClose
-	}
-	return err
-}
-
-// shortHash keeps raw session IDs out of the state file and the decision log.
-func shortHash(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:6])
+	return false
 }

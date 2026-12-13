@@ -15,7 +15,7 @@ import (
 func testRouter(t *testing.T, now *time.Time) *router {
 	cfg := defaultConfig()
 	cfg.Mode = "active"
-	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+	cfg.StateFile = filepath.Join(privateTemp(t), "state.json")
 	r := newRouter(cfg)
 	r.now = func() time.Time { return *now }
 	return r
@@ -31,7 +31,7 @@ func pickReq(session string, ids ...string) pluginapi.SchedulerPickRequest {
 }
 
 func claudeReset(r *router, id string, at time.Time) {
-	r.observe(pluginapi.UsageRecord{AuthID: id, ResponseHeaders: map[string][]string{"Anthropic-Ratelimit-Unified-7d-Reset": {strconv.FormatInt(at.Unix(), 10)}}})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: id, ResponseHeaders: map[string][]string{"Anthropic-Ratelimit-Unified-7d-Reset": {strconv.FormatInt(at.Unix(), 10)}}})
 }
 
 func TestNewSessionsGoToSoonestResetAndStay(t *testing.T) {
@@ -69,18 +69,18 @@ func TestFailoverThenRebind(t *testing.T) {
 	if got := r.pick(pickReq("s1", "b")).AuthID; got != "b" {
 		t.Fatalf("failover picked %q", got)
 	}
-	if got := r.st.Bindings[keyOf(pickReq("s1"))].AuthID; got != "a" {
+	if got := r.st.Bindings[r.keyOf(pickReq("s1"))].AuthID; got != "a" {
 		t.Fatalf("short outage rebound session to %q", got)
 	}
 	now = now.Add(20 * time.Minute)
 	r.pick(pickReq("s1", "b"))
-	if got := r.st.Bindings[keyOf(pickReq("s1"))].AuthID; got != "b" {
+	if got := r.st.Bindings[r.keyOf(pickReq("s1"))].AuthID; got != "b" {
 		t.Fatalf("long outage kept binding on %q", got)
 	}
 }
 
 func TestBindingsSurviveRestart(t *testing.T) {
-	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	r := testRouter(t, &now)
 	claudeReset(r, "a", now.Add(time.Hour))
 	claudeReset(r, "b", now.Add(2*time.Hour))
@@ -125,7 +125,7 @@ func TestCodexWeeklyWindow(t *testing.T) {
 
 // codexWeekly sends the weekly window in the primary slot, the current layout; the older one put it in the secondary slot.
 func codexWeekly(r *router, id string, at time.Time, usedPercent string, failed bool) {
-	rec := pluginapi.UsageRecord{AuthID: id, Failed: failed, ResponseHeaders: map[string][]string{
+	rec := pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: id, Failed: failed, ResponseHeaders: map[string][]string{
 		"X-Codex-Primary-Window-Minutes": {"10080"},
 		"X-Codex-Primary-Reset-At":       {strconv.FormatInt(at.Unix(), 10)},
 		"X-Codex-Primary-Used-Percent":   {usedPercent},
@@ -169,9 +169,9 @@ func TestNoSessionHeaderLeavesItToCLIProxyAPI(t *testing.T) {
 	}
 }
 
-func keyOf(req pluginapi.SchedulerPickRequest) string {
+func (r *router) keyOf(req pluginapi.SchedulerPickRequest) string {
 	key, _ := sessionKeys("claude", req)
-	return shortHash(key)
+	return r.hash(key)
 }
 
 func TestSubagentInheritsParentAccount(t *testing.T) {
@@ -207,15 +207,17 @@ func TestHeaderFallbackRejectsWhatCLIProxyAPIRejects(t *testing.T) {
 }
 
 func TestHeaderFallbackMatchesCanonicalKey(t *testing.T) {
+	now := time.Now()
+	r := testRouter(t, &now)
 	withMeta := pickReq("s1")
 	withMeta.Options.Metadata = map[string]any{"canonical_session_id": "claude:s1"}
-	if keyOf(withMeta) != keyOf(pickReq("s1")) {
+	if r.keyOf(withMeta) != r.keyOf(pickReq("s1")) {
 		t.Fatal("header fallback and CLIProxyAPI identity give different keys for the same main session")
 	}
 }
 
 func TestShadowBindingsDoNotCarryIntoActive(t *testing.T) {
-	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	r := testRouter(t, &now)
 	r.cfg.Mode, r.st.Mode = "shadow", "shadow"
 	claudeReset(r, "a", now.Add(time.Hour))
@@ -234,45 +236,33 @@ func TestShadowBindingsDoNotCarryIntoActive(t *testing.T) {
 	}
 }
 
-func TestCorruptBindingIsIgnored(t *testing.T) {
-	cfg := defaultConfig()
-	cfg.Mode = "active"
-	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
-	if err := os.WriteFile(cfg.StateFile, []byte(`{"mode":"active","bindings":{"k":null}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	r := newRouter(cfg)
-	r.dirty = true
-	if err := r.save(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestUnreadableStateFileIsKeptAside(t *testing.T) {
-	cfg := defaultConfig()
-	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
-	if err := os.WriteFile(cfg.StateFile, []byte(`{"mode":`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	r := newRouter(cfg)
-	r.dirty = true
-	if err := r.save(); err != nil {
-		t.Fatal(err)
-	}
-	if raw, err := os.ReadFile(cfg.StateFile + ".corrupt"); err != nil || string(raw) != `{"mode":` {
-		t.Fatalf("damaged file not kept aside: %q, %v", raw, err)
+func TestRefuseForeignState(t *testing.T) {
+	for _, data := range []string{"{}", "not a state"} {
+		cfg := defaultConfig()
+		cfg.StateFile = filepath.Join(privateTemp(t), "state.enc")
+		if err := os.WriteFile(cfg.StateFile, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		r := newRouter(cfg)
+		r.dirty = true
+		if r.save() == nil {
+			t.Fatal("foreign state accepted")
+		}
+		got, _ := os.ReadFile(cfg.StateFile)
+		if string(got) != data {
+			t.Fatal("replaced foreign data")
+		}
 	}
 }
-
 func claudeWeekly(r *router, id string, at time.Time, used string) {
-	r.observe(pluginapi.UsageRecord{AuthID: id, ResponseHeaders: map[string][]string{
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: id, ResponseHeaders: map[string][]string{
 		"Anthropic-Ratelimit-Unified-7d-Reset":       {strconv.FormatInt(at.Unix(), 10)},
 		"Anthropic-Ratelimit-Unified-7d-Utilization": {used},
 	}})
 }
 
 func rejected(r *router, id, model, claim string, until time.Time) {
-	r.observe(pluginapi.UsageRecord{AuthID: id, Model: model, Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 429}, ResponseHeaders: map[string][]string{
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: id, Model: model, Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 429}, ResponseHeaders: map[string][]string{
 		"Anthropic-Ratelimit-Unified-Status":               {"rejected"},
 		"Anthropic-Ratelimit-Unified-Representative-Claim": {claim},
 		"Anthropic-Ratelimit-Unified-Reset":                {strconv.FormatInt(until.Unix(), 10)},
@@ -303,7 +293,7 @@ func TestUsedUpAccountGetsNoNewSessionUntilANewWindowShows(t *testing.T) {
 		t.Fatalf("picked %q, want a as the last resort", got)
 	}
 	// A 200 without weekly headers proves nothing (extra usage can serve a full window).
-	r.observe(pluginapi.UsageRecord{AuthID: "a"})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a"})
 	if s, _ := r.standing("a", "", true, now); s != awaiting {
 		t.Fatalf("headerless success cleared the used-up mark: %v", s)
 	}
@@ -323,7 +313,7 @@ func TestRejectedWeeklyClaimMovesBoundSessionNow(t *testing.T) {
 	if got := r.pick(pickReq("s1", "a", "b")).AuthID; got != "b" {
 		t.Fatalf("session stayed on used-up account: %q", got)
 	}
-	if got := r.st.Bindings[keyOf(pickReq("s1"))].AuthID; got != "b" {
+	if got := r.st.Bindings[r.keyOf(pickReq("s1"))].AuthID; got != "b" {
 		t.Fatalf("binding not moved: %q", got)
 	}
 }
@@ -342,7 +332,7 @@ func TestOnlyTheSevenDayClaimMarksTheSharedWeek(t *testing.T) {
 
 // scopedWeekly sends the headers Claude adds on a request to a model with its own weekly bucket, as reported for Fable in 1jehuang/jcode#1501: the shared 7d window has room, 7d_oi is the scoped one.
 func scopedWeekly(r *router, id, model, status, used string, until time.Time, failed bool) {
-	rec := pluginapi.UsageRecord{AuthID: id, Model: model, Failed: failed, ResponseHeaders: map[string][]string{
+	rec := pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: id, Model: model, Failed: failed, ResponseHeaders: map[string][]string{
 		"Anthropic-Ratelimit-Unified-7d-Reset":             {strconv.FormatInt(until.Add(72*time.Hour).Unix(), 10)},
 		"Anthropic-Ratelimit-Unified-7d-Utilization":       {"0.65"},
 		"Anthropic-Ratelimit-Unified-7d_oi-Status":         {status},
@@ -388,7 +378,7 @@ func TestUnknownScopedBucketsAreLeftAlone(t *testing.T) {
 	// Whether a 7d_sonnet bucket rides only on Sonnet responses is unconfirmed, so its rejection must not mark any family.
 	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 	r := testRouter(t, &now)
-	r.observe(pluginapi.UsageRecord{AuthID: "a", Model: "claude-opus-5", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 429}, ResponseHeaders: map[string][]string{
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a", Model: "claude-opus-5", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 429}, ResponseHeaders: map[string][]string{
 		"Anthropic-Ratelimit-Unified-7d_sonnet-Status": {"rejected"},
 		"Anthropic-Ratelimit-Unified-7d_sonnet-Reset":  {strconv.FormatInt(now.Add(time.Hour).Unix(), 10)},
 	}})
@@ -401,7 +391,7 @@ func TestScopedBucketWithoutResetFallsBackToRetryAfter(t *testing.T) {
 	// The header list in 1jehuang/jcode#1501, the one public report of a rejected 7d_oi bucket, shows utilization, status and retry-after and no 7d_oi-reset; whether the reset was absent or left out of the list is unconfirmed.
 	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 	r := testRouter(t, &now)
-	r.observe(pluginapi.UsageRecord{AuthID: "a", Model: "claude-fable-5-1", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 429}, ResponseHeaders: map[string][]string{
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a", Model: "claude-fable-5-1", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 429}, ResponseHeaders: map[string][]string{
 		"Anthropic-Ratelimit-Unified-7d_oi-Status":      {"rejected"},
 		"Anthropic-Ratelimit-Unified-7d_oi-Utilization": {"1.0"},
 		"Retry-After": {"236495"},
@@ -423,7 +413,7 @@ func TestRouteAliasFindsThePerModelLimit(t *testing.T) {
 	if got := r.pick(modelReq("s1", "best", "a", "b")).AuthID; got != "a" {
 		t.Fatalf("first pick %q", got)
 	}
-	r.observe(pluginapi.UsageRecord{AuthID: "a", Model: "claude-fable-5-1", Alias: "best", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 429}, ResponseHeaders: map[string][]string{
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a", Model: "claude-fable-5-1", Alias: "best", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 429}, ResponseHeaders: map[string][]string{
 		"Anthropic-Ratelimit-Unified-7d_oi-Status": {"rejected"},
 		"Anthropic-Ratelimit-Unified-7d_oi-Reset":  {strconv.FormatInt(now.Add(2*time.Hour).Unix(), 10)},
 	}})
@@ -495,14 +485,14 @@ func TestModelWeeklyLimitOnlyMovesThatModelsSessions(t *testing.T) {
 	if s, _ := r.standing("a", "claude-fable-5-1", true, now); s != awaiting {
 		t.Fatalf("fable mark lifted without evidence: %v", s)
 	}
-	r.observe(pluginapi.UsageRecord{AuthID: "a", Model: "claude-fable-5-1"})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a", Model: "claude-fable-5-1"})
 	if s, _ := r.standing("a", "claude-fable-5-1", true, now); s != ready {
 		t.Fatalf("successful fable request did not clear the mark: %v", s)
 	}
 }
 
 func authFailure(r *router, id string, status int) {
-	r.observe(pluginapi.UsageRecord{AuthID: id, Failed: true, Failure: pluginapi.UsageFailure{StatusCode: status}})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: id, Failed: true, Failure: pluginapi.UsageFailure{StatusCode: status}})
 }
 
 func TestRejectedLoginMovesBoundSessionNow(t *testing.T) {
@@ -515,10 +505,10 @@ func TestRejectedLoginMovesBoundSessionNow(t *testing.T) {
 		authFailure(r, "a", status)
 		// CLIProxyAPI drops a revoked login from the candidates; the session must not wait out rebind_after.
 		r.pick(pickReq("s1", "b"))
-		if got := r.st.Bindings[keyOf(pickReq("s1"))].AuthID; got != "b" {
+		if got := r.st.Bindings[r.keyOf(pickReq("s1"))].AuthID; got != "b" {
 			t.Fatalf("%d kept the binding on %q", status, got)
 		}
-		r.observe(pluginapi.UsageRecord{AuthID: "a"})
+		r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a"})
 		if s, _ := r.standing("a", "", true, now); s != ready {
 			t.Fatalf("a success did not clear the %d: %v", status, s)
 		}
@@ -528,13 +518,13 @@ func TestRejectedLoginMovesBoundSessionNow(t *testing.T) {
 func TestAnOlderRequestsLateSuccessDoesNotClearARejection(t *testing.T) {
 	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 	r := testRouter(t, &now)
-	r.observe(pluginapi.UsageRecord{AuthID: "a", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 403}, RequestedAt: now.Add(-2 * time.Second), Latency: time.Second})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 403}, RequestedAt: now.Add(-2 * time.Second), Latency: time.Second})
 	// A request dispatched a minute before the rejection finishes after it: the login was still good back then, not now.
-	r.observe(pluginapi.UsageRecord{AuthID: "a", RequestedAt: now.Add(-time.Minute), Latency: 70 * time.Second})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a", RequestedAt: now.Add(-time.Minute), Latency: 70 * time.Second})
 	if s, _ := r.standing("a", "", true, now); s != unusable {
 		t.Fatalf("an older request's success cleared the rejection: %v", s)
 	}
-	r.observe(pluginapi.UsageRecord{AuthID: "a", RequestedAt: now.Add(time.Second), Latency: time.Second})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a", RequestedAt: now.Add(time.Second), Latency: time.Second})
 	if s, _ := r.standing("a", "", true, now); s != ready {
 		t.Fatalf("a later request's success did not clear the rejection: %v", s)
 	}
@@ -543,15 +533,15 @@ func TestAnOlderRequestsLateSuccessDoesNotClearARejection(t *testing.T) {
 func TestCloudflareChallengeIsNotARejectedLogin(t *testing.T) {
 	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 	r := testRouter(t, &now)
-	r.observe(pluginapi.UsageRecord{AuthID: "a", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 403, Body: `<html><head><title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>`}})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 403, Body: `<html><head><title>Just a moment...</title><script src="/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1"></script>`}})
 	if s, why := r.standing("a", "", true, now); s != ready {
 		t.Fatalf("challenge page marked a: %v %s", s, why)
 	}
-	r.observe(pluginapi.UsageRecord{AuthID: "b", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 403}, ResponseHeaders: map[string][]string{"Cf-Mitigated": {"challenge"}}})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "b", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 403}, ResponseHeaders: map[string][]string{"Cf-Mitigated": {"challenge"}}})
 	if s, why := r.standing("b", "", true, now); s != ready {
 		t.Fatalf("challenge header marked b: %v %s", s, why)
 	}
-	r.observe(pluginapi.UsageRecord{AuthID: "c", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 403, Body: `{"error":{"type":"permission_error"}}`}})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "c", Failed: true, Failure: pluginapi.UsageFailure{StatusCode: 403, Body: `{"error":{"type":"permission_error"}}`}})
 	if s, _ := r.standing("c", "", true, now); s != unusable {
 		t.Fatalf("a real 403 left c %v", s)
 	}
@@ -594,7 +584,7 @@ func TestAccountWithoutWeeklyHeadersStopsWinningNewSessions(t *testing.T) {
 	now := time.Date(2030, 1, 1, 12, 0, 0, 0, time.UTC)
 	r := testRouter(t, &now)
 	claudeReset(r, "b", now.Add(96*time.Hour))
-	r.observe(pluginapi.UsageRecord{AuthID: "a"}) // e.g. an API key: answers, never reports a weekly window
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a"}) // e.g. an API key: answers, never reports a weekly window
 	if got := r.pick(pickReq("s1", "a", "b")).AuthID; got != "b" {
 		t.Fatalf("picked %q, want b (a will never report a reset)", got)
 	}
@@ -607,7 +597,7 @@ func TestEveryAccountUnusableLeavesItToCLIProxyAPI(t *testing.T) {
 	if resp := r.pick(pickReq("s1", "a")); resp.Handled {
 		t.Fatalf("handled with only a used-up account: %+v", resp)
 	}
-	if _, ok := r.st.Bindings[keyOf(pickReq("s1"))]; ok {
+	if _, ok := r.st.Bindings[r.keyOf(pickReq("s1"))]; ok {
 		t.Fatal("bound a session to nothing")
 	}
 }
@@ -619,7 +609,7 @@ func TestStateFileHoldsNoKeysOrRawHeaders(t *testing.T) {
 	req := pickReq("session-raw-id", "a")
 	req.Options.Headers["Authorization"] = []string{"Bearer client-proxy-key"}
 	r.pick(req)
-	r.observe(pluginapi.UsageRecord{AuthID: "a", APIKey: "client-proxy-key", ResponseHeaders: map[string][]string{"Anthropic-Ratelimit-Unified-7d-Reset": {"1893456000"}}})
+	r.observe(pluginapi.UsageRecord{Provider: "claude", AuthType: "oauth", AuthID: "a", APIKey: "client-proxy-key", ResponseHeaders: map[string][]string{"Anthropic-Ratelimit-Unified-7d-Reset": {"1893456000"}}})
 	if err := r.save(); err != nil {
 		t.Fatal(err)
 	}
@@ -637,13 +627,13 @@ func TestStateFileHoldsNoKeysOrRawHeaders(t *testing.T) {
 func TestStateTimesAreUTC(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.Mode = "active"
-	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+	cfg.StateFile = filepath.Join(privateTemp(t), "state.json")
 	r := newRouter(cfg)
 	r.pick(pickReq("s1", "a"))
 	if loc := r.st.Recent[0].At.Location(); loc != time.UTC {
 		t.Fatalf("decision time recorded in %v, want UTC", loc)
 	}
-	if loc := r.st.Bindings[keyOf(pickReq("s1"))].LastSeen.Location(); loc != time.UTC {
+	if loc := r.st.Bindings[r.keyOf(pickReq("s1"))].LastSeen.Location(); loc != time.UTC {
 		t.Fatalf("binding time recorded in %v, want UTC", loc)
 	}
 }
@@ -660,4 +650,75 @@ func TestConcurrentPicksObservesAndSaves(t *testing.T) {
 		go func() { defer wg.Done(); _ = r.save() }()
 	}
 	wg.Wait()
+}
+
+func privateTemp(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestSecureStateAndLimits(t *testing.T) {
+	now := time.Now().UTC()
+	r := testRouter(t, &now)
+	rec := pluginapi.UsageRecord{AuthID: "address@example.org", Provider: "claude", AuthType: "oauth", BaseURL: "https://relay.invalid"}
+	r.observe(rec)
+	if len(r.st.Accounts) != 0 {
+		t.Fatal("untrusted usage accepted")
+	}
+	claudeReset(r, rec.AuthID, now.Add(30*24*time.Hour))
+	if !r.st.Accounts[rec.AuthID].WeeklyReset.IsZero() {
+		t.Fatal("implausible reset")
+	}
+	for i := 0; i < maxBindings+3; i++ {
+		r.pick(pickReq(strconv.Itoa(i), rec.AuthID))
+	}
+	if len(r.st.Bindings) != maxBindings {
+		t.Fatal("binding cap")
+	}
+	if err := r.save(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(r.cfg.StateFile)
+	if err != nil || strings.Contains(string(data), rec.AuthID) {
+		t.Fatal("state is not private")
+	}
+	data[len(data)-1] ^= 1
+	if err := os.WriteFile(r.cfg.StateFile, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if newRouter(r.cfg).loadErr == nil {
+		t.Fatal("modified state accepted")
+	}
+	r.dirty = true
+	if r.save() == nil {
+		t.Fatal("concurrent overwrite")
+	}
+}
+
+func TestNoSymlinkState(t *testing.T) {
+	d := privateTemp(t)
+	cfg := defaultConfig()
+	cfg.StateFile = filepath.Join(d, "state.enc")
+	if err := os.Symlink(filepath.Join(d, "other"), cfg.StateFile); err != nil {
+		t.Fatal(err)
+	}
+	if newRouter(cfg).loadErr == nil {
+		t.Fatal("symlink accepted")
+	}
+}
+
+func FuzzWeeklyWindow(f *testing.F) {
+	f.Add("604800")
+	f.Add("9999999999999999")
+	f.Fuzz(func(t *testing.T, v string) {
+		now := time.Now()
+		w, ok := weeklyWindow(map[string][]string{"X-Codex-Primary-Window-Minutes": {"10080"}, "X-Codex-Primary-Reset-After-Seconds": {v}}, now)
+		if ok && w.reset.After(now.Add(8*24*time.Hour)) {
+			t.Fatal("invalid deadline")
+		}
+	})
 }

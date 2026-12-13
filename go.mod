@@ -1,4 +1,4 @@
-module github.com/stavarengo/CLIProxyAPI-Expiring-Quota-First
+module github.com/ArnavBharti/CLIProxyAPI-Expiring-Quota-First
 
 go 1.26.10
 

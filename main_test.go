@@ -36,7 +36,10 @@ func configureWith(t *testing.T, yaml string) {
 }
 
 func TestReconfigureKeepsWhatWasLearnedWithoutTheStateFile(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTemp(t)
+	t.Setenv("CPA_SCHEDULER_DIR", dir)
+	current = nil
+	quiesced = false
 	configureWith(t, "mode: shadow\nstate_file: "+filepath.Join(dir, "old.json"))
 	t.Cleanup(stop)
 	r := active()
@@ -56,13 +59,17 @@ func TestReconfigureKeepsWhatWasLearnedWithoutTheStateFile(t *testing.T) {
 	if err := r.save(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "new.json")); err != nil {
-		t.Fatalf("the next save did not go to the new state file: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "state.enc")); err != nil {
+		t.Fatalf("the next save did not use the private state location: %v", err)
 	}
 }
 
 func TestQuiesceSavesForTheReplacementCopy(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "state.json")
+	dir := privateTemp(t)
+	t.Setenv("CPA_SCHEDULER_DIR", dir)
+	current = nil
+	quiesced = false
+	file := filepath.Join(dir, "other.json")
 	configureWith(t, "mode: shadow\nstate_file: "+file)
 	t.Cleanup(stop)
 	claudeReset(active(), "a", time.Now().Add(time.Hour))

@@ -39,6 +39,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,10 +56,11 @@ import (
 var version = "0.0.0-dev"
 
 var (
-	mu      sync.Mutex
-	current *router
-	stopper chan struct{}
-	stopped chan struct{} // closed once saveLoop has made its final save
+	quiesced bool
+	mu       sync.Mutex
+	current  *router
+	stopper  chan struct{}
+	stopped  chan struct{} // closed once saveLoop has made its final save
 )
 
 func main() {}
@@ -78,6 +81,9 @@ func cliproxy_plugin_init(_ *C.cliproxy_host_api, plugin *C.cliproxy_plugin_api)
 func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t, response *C.cliproxy_buffer) C.int {
 	if response != nil {
 		response.ptr, response.len = nil, 0
+	}
+	if requestLen > 16<<20 || method == nil || response == nil {
+		return 1
 	}
 	var raw []byte
 	if request != nil && requestLen > 0 {
@@ -124,6 +130,9 @@ func handle(method string, raw []byte) (out []byte, err error) {
 		stop()
 		return okEnvelope(struct{}{})
 	case pluginabi.MethodPluginQuiesce:
+		mu.Lock()
+		quiesced = true
+		mu.Unlock()
 		// CLIProxyAPI sends this before it loads a replacement copy of the plugin, which reads the state file. This copy keeps answering from memory until it is retired, but writes no more, so the replacement reads a file that no longer changes.
 		stop()
 		return okEnvelope(struct{}{})
@@ -167,7 +176,7 @@ func configure(raw []byte) error {
 	if cfg.Mode != "shadow" && cfg.Mode != "active" {
 		return fmt.Errorf("expiring-quota-first config: mode must be shadow or active, got %q", cfg.Mode)
 	}
-	if cfg.TTL <= 0 || cfg.RebindAfter <= 0 {
+	if cfg.TTL <= 0 || cfg.TTL > 168*time.Hour || cfg.RebindAfter <= 0 || cfg.RebindAfter > 168*time.Hour {
 		return fmt.Errorf("expiring-quota-first config: ttl and rebind_after must be positive")
 	}
 	if cfg.MinRemaining < 0 || cfg.MinRemaining > 100 {
@@ -175,8 +184,25 @@ func configure(raw []byte) error {
 	}
 	mu.Lock()
 	defer mu.Unlock()
+	if quiesced {
+		return fmt.Errorf("scheduler quiesced")
+	}
+	if !filepath.IsAbs(cfg.StateFile) {
+		return fmt.Errorf("missing home directory")
+	}
+	if root := os.Getenv("CPA_SCHEDULER_DIR"); root != "" {
+		if !filepath.IsAbs(root) {
+			return fmt.Errorf("invalid state directory")
+		}
+		cfg.StateFile = filepath.Join(root, "state.enc")
+	}
 	if current == nil {
 		current = newRouter(cfg)
+		if current.loadErr != nil {
+			e := current.loadErr
+			current = nil
+			return e
+		}
 	} else {
 		current.reconfigure(cfg)
 	}
@@ -243,13 +269,12 @@ func registration() any {
 			Name:             "expiring-quota-first",
 			Version:          version,
 			Author:           "stavarengo",
-			GitHubRepository: "https://github.com/stavarengo/CLIProxyAPI-Expiring-Quota-First",
+			GitHubRepository: "https://github.com/ArnavBharti/CLIProxyAPI-Expiring-Quota-First",
 			ConfigFields: []pluginapi.ConfigField{
 				{Name: "mode", Type: pluginapi.ConfigFieldTypeEnum, EnumValues: []string{"shadow", "active"}, Description: "shadow only records decisions; active routes."},
 				{Name: "ttl", Type: pluginapi.ConfigFieldTypeString, Description: "Idle time before a session forgets its account (default " + shortDuration(d.TTL) + ")."},
 				{Name: "rebind_after", Type: pluginapi.ConfigFieldTypeString, Description: "How long a bound account may be unavailable before the session moves (default " + shortDuration(d.RebindAfter) + ")."},
 				{Name: "min_remaining", Type: pluginapi.ConfigFieldTypeNumber, Description: "Weekly percent left below which new sessions avoid an account while another is ready (default " + strconv.FormatFloat(d.MinRemaining, 'f', -1, 64) + ")."},
-				{Name: "state_file", Type: pluginapi.ConfigFieldTypeString, Description: "Where bindings, what was learned about each account and the recent picks are kept (default " + d.StateFile + ")."},
 			},
 		},
 		"capabilities": map[string]bool{"scheduler": true, "usage_plugin": true},
