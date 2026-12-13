@@ -1,8 +1,10 @@
 module github.com/stavarengo/CLIProxyAPI-Expiring-Quota-First
 
-go 1.26.0
+go 1.26.10
 
 require (
-	github.com/router-for-me/CLIProxyAPI/v8 v8.0.33
+	github.com/router-for-me/CLIProxyAPI/v8 v8.1.23
 	gopkg.in/yaml.v3 v3.0.1
 )
+
+require github.com/MoeForge/moego v0.1.0-alpha.5 // indirect
